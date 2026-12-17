@@ -1,0 +1,12 @@
+mach create "band8"
+machine LoadPlatformDescription @/home/user/Data/Dev/miband8-re/sim/ambiq-apollo4-band8.repl
+
+sysbus LoadBinary @/home/user/Data/Dev/miband8-re/sections/sec01.bin 0x200
+sysbus WriteDoubleWord 0x0 0x10160000
+sysbus WriteDoubleWord 0x4 0x201
+
+sysbus SilenceRange <0x4FFFF000 0x1000>
+
+cpu Reset
+emulation RunFor "0.05"
+cpu StartGdbServer 3333

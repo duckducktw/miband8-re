@@ -110,6 +110,11 @@
   **整包映像（flat）也 0 筆 xref**：無 u32 指標（整包 fw 搜 0x3bd650 0 筆）、capstone 掃 PC-relative ADR/LDR 無命中、無 movw/movt、常見 hash（fnv1a/fnv1/djb2/sdbm/crc32/*31）無命中；0x3bc000–0x3be000 全區非 flow xref 只有 12 筆（全是各函式自身 literal pool 載入，與字串無關）→ 字串 blob（約 0x3bc1a4 起）**唯一**被指到的地方是那張分塊 (len,ptr) 表（0x4e2e60 起、1626+ 筆、ptr 檔絕對偏移連號接續整個 blob）。推測＝log/字串字典（按索引取用，代碼只帶 index）或 debug 名表；API→函式對應還沒著落。
 - 該「(len,ptr) 表」其實**不是字串字典**：表在 0x4e2d18–0x50bc90（20975 筆，每筆 8 bytes、ptr 檔絕對），抽樣內容是**混合的程式碼/資料 chunk**（例 chunk1 0x37235f 是 Thumb 指令、chunk500 0x39c97a 亦然）→ 像 firmware 區塊索引/校驗/hotpatch 表，非字串用。整包 fw 內找不到任何指向 API 名字字串的指標（含 thumb bit 變體、±128 近值、literal/movw/movt、PC-relative）→ 靜態角度**這些名字沒有任何使用點**（可能純 debug/名稱表）。
 - JerryScript：依字串（async/promise/typedarray/regexp 檔名）＋ prelude 用 ES6 `class`/`let` → 應是 JerryScript 3.x（非舊 2.x 易中 CVE 版）。
+- **Ghidra 常數 xref 掃描**（`tools/ghidra/ConstantsRefs.java`；BOOT 線要的）：
+  - `0xE000ED08`（VTOR）被 3 個 reset 樣函式引用：`FUN_0000f73c`（flat 0xf73c，sec01 區）、`FUN_00066d5c`（0x66d5c，sec02 區）、`FUN_00179fac`（0x179fac，sec03 區）→ 三段各有一套 startup（`FUN_0000f73c` 反編譯＝set MSP from VTOR、enable IRQ/FIQ、DSB/ISB、SVC）。
+  - `0x4FFFF000`：literal `0x1258`（無 xref）、`0x1448`（被 `FUN_004a1be4`、`FUN_004a1ff0` DATA 引用；`FUN_004a1be4` 反編譯是大型物件初始化，非明顯 boot magic）。
+  - `0x40090094`：找不到 literal（應是基址+位移動態算出）。
+- **Renode 續測（pwrctrl PythonPeripheral 記錄版，`sim/ambiq-apollo4-band8.repl`＋`sim/band8_try3.resc`）**：`SilenceRange` 語法是 `<起點 大小>`（不是兩個位址）；`sysbus SilenceRange <0x4FFFF000 0x1000>` 之後 0x4FFFF000 warning 消失。pwrctrl stub 記錄到：read 0x4→0、write 0x4=0x20000、read 0x8→0、read 0x0→0，之後 PC=`0xEFFFFFFE`（走出記憶體）。→ pwrctrl 回值/行為還要按真正的 Ambiq PowerController 語意補（不是亂回 0）；改用 `sim/band8_apollo4_stub.repl`（另一位寫的 `band8_apollo4_try4.repl` 有 read 回 0xFFFFFFFF 版）。
 
 ## 6. 建議先讀的技能
 
