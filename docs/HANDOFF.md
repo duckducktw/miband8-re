@@ -97,7 +97,7 @@
    - JerryScript 版本已知 CVE（對比韌體字串的版本/年份）
    - 驗收：每個候選寫「入口 API／欄位、可控制的值、為何越界、影響（僅靜態推理可標未驗證）」
 4. **自訂 JS 表盤**：拿官方 4 小程序表盤當模板（不在這包全量裡）或自造 `type_element_js` 區塊；用 `vibrationMsg`＋`create_timer` 做「震動＋計時」測試表盤 → 驗收：真機可開、會震動
-5. **raw sensor 再調**：找為什麼只來 1 批、WORKOUT_WATCH_OPEN 從不出現；試 `supportedVersions=2`、不要送 45/49；目標：持續 accel stream
+5. **raw sensor 再調**（2026-12-17 深夜新測，見 §5.2）：找為什麼只來 1 批、WORKOUT_WATCH_OPEN 從不出現；試 `supportedVersions=2`（→0 批，排除）、不要送 45/49（SAA-faithful 版送 49 ticker→0 批）、Gadgetbridge 原始碼流程已試完→仍未連續
 
 ## 5.1 目前靜態分析環境與初步結果（2026-12-17 續）
 
@@ -110,6 +110,16 @@
   **整包映像（flat）也 0 筆 xref**：無 u32 指標（整包 fw 搜 0x3bd650 0 筆）、capstone 掃 PC-relative ADR/LDR 無命中、無 movw/movt、常見 hash（fnv1a/fnv1/djb2/sdbm/crc32/*31）無命中；0x3bc000–0x3be000 全區非 flow xref 只有 12 筆（全是各函式自身 literal pool 載入，與字串無關）→ 字串 blob（約 0x3bc1a4 起）**唯一**被指到的地方是那張分塊 (len,ptr) 表（0x4e2e60 起、1626+ 筆、ptr 檔絕對偏移連號接續整個 blob）。推測＝log/字串字典（按索引取用，代碼只帶 index）或 debug 名表；API→函式對應還沒著落。
 - 該「(len,ptr) 表」其實**不是字串字典**：表在 0x4e2d18–0x50bc90（20975 筆，每筆 8 bytes、ptr 檔絕對），抽樣內容是**混合的程式碼/資料 chunk**（例 chunk1 0x37235f 是 Thumb 指令、chunk500 0x39c97a 亦然）→ 像 firmware 區塊索引/校驗/hotpatch 表，非字串用。整包 fw 內找不到任何指向 API 名字字串的指標（含 thumb bit 變體、±128 近值、literal/movw/movt、PC-relative）→ 靜態角度**這些名字沒有任何使用點**（可能純 debug/名稱表）。
 - JerryScript：依字串（async/promise/typedarray/regexp 檔名）＋ prelude 用 ES6 `class`/`let` → 應是 JerryScript 3.x（非舊 2.x 易中 CVE 版）。
+
+## 5.2 手環端 raw sensor 再測（2026-12-17 深夜）
+
+- 前置：手環會被手機 App 搶線 → 先 `adb shell pm revoke <pkg> BLUETOOTH_SCAN/CONNECT` + `am force-stop` 兩個 pkg（com.mi.health、GB）後 PC 才掃得到（實測 revoke 後立刻出現 fe95 廣播）。測完已 `pm grant` 還原。
+- Key：`XiaomiFit.main.log` 有 2 把 `encryptKey`（29 筆重複、2 個 distinct）；`band8_keys.txt` 原本是第 1 把 → `WRONG KEY (hmac mismatch)`；用**第 2 把**（後出現的）auth 成功（battery 92% state 2），已寫回 `band8_keys.txt`。
+- 對照 Gadgetbridge 原始碼 `XiaomiSleepAsAndroidManager.java`（codeberg master）：流程 = FINISH(status 3)→等 500ms→(若有 HR 請求) 送 8/45 REALTIME_STATS_START→STARTED(status 0)→stats ticker 立即送 8/49 workoutStatsPhone{durationSeconds, heartRate 255, calories 0, distance 0}（前 10s 每 1s、之後每 5s）→24s keepalive 重送 status 0→30s 沒批次重啟（最多 3 次）；收到 8/30 要回 workoutOpenReply{code 0, selectedVersion 2, gpsAccuracy 2}。
+- 照該流程重寫（`/tmp/xiaomi-band8-saa.py`，`--raw-seconds 40`）：**raw_batches=0**、open_requests=0；subtype 26 echo×2、subtype 50 workoutStatsWatch hr=0 一次、stats 送 16 次。加 `--raw-realtime`：多收到 **subtype 47 REALTIME_STATS_EVENT 一次**（HR 也 0），仍 0 批。
+- 舊流程（skill script，`--raw-seconds 12`）連跑 3 次：1 批（5 樣本）/ 1 批（8 樣本）/ 0 批 → 不穩、最多 1 批且是部份 batch。
+- 其他變體：supportedVersions=2 → 0 批；「等收到 8/50 才送 49」→ 0 批；不送 49/45（舊流程）→ 偶 1 批。
+- 結論（Band 8 1.7.230）：band 不發 8/30（WORKOUT_WATCH_OPEN），raw 只來 1 個不完整批次（5 或 8 樣本、10 筆/批的協定）就沉默。GB 的 SAA 流程可能只對新款/其他 sport 代碼有效；下一步可試：不同 sport id（非 810）、WearOS/其他 handshake、或先由 band 端開 workout。
 - **Ghidra 常數 xref 掃描**（`tools/ghidra/ConstantsRefs.java`；BOOT 線要的）：
   - `0xE000ED08`（VTOR）被 3 個 reset 樣函式引用：`FUN_0000f73c`（flat 0xf73c，sec01 區）、`FUN_00066d5c`（0x66d5c，sec02 區）、`FUN_00179fac`（0x179fac，sec03 區）→ 三段各有一套 startup（`FUN_0000f73c` 反編譯＝set MSP from VTOR、enable IRQ/FIQ、DSB/ISB、SVC）。
   - `0x4FFFF000`：literal `0x1258`（無 xref）、`0x1448`（被 `FUN_004a1be4`、`FUN_004a1ff0` DATA 引用；`FUN_004a1be4` 反編譯是大型物件初始化，非明顯 boot magic）。
