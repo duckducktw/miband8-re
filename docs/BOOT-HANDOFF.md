@@ -151,3 +151,49 @@ D. **真正的 UART 輸出**：Apollo4 uart0..3 在 0x4001C000..0x4001F000（PL0
 1. **比對 28 個 thunk 目標 vs 函式頭距離**（用 Ghidra 的函式清單或 capstone 找 push 邊界）→ 若一致偏移 → TCM copy 位址/長度線索。
 2. 若 thunk 是對的 → **為什麼 r4=1 會被當 ctx 指標**：0x686c 這支 init 為何 `movs r0,#1`？看 0xb1e0 是不是 `am_hal_pwrctrl_*`（控制暫存器寫 0x40000000 到 [r3+0x34] 像 PWRCTRL 某 bit 開關）。
 3. 補周邊（MCUCTRL/RSTGEN/SECURITY/WDT…）正確回值：`SilenceRange 0x40020000-0x40020FFF` + `0x47FF0000-0x47FF0004` 目前直接回 0（不是 missing 警告）→ 讀值 0 可能讓 init 走錯分支、留下沒初始化的物件（r0=1 的遠因）。
+
+---
+
+## 9. 續 4：破案——正確載入位址是 **0x17000**（整包=flat 映像）；跑到 NVIC 掃描時 Renode NVIC 崩潰
+
+### 9.1 關鍵突破：base = 0x17000（`位址 = 套件檔內偏移 + 0x17000`）
+
+前幾輪「base 0 / 0x200」都是錯的。證據：
+- Apollo4 SDK linker script：`MCU_MRAM ORIGIN = 0x18000`（前 0x18000 是 SBL 區），`KEEP(*(.isr_vector))` 放映像最前面 → **vector table 在 0x18000**。
+- 套件檔 **pkg 0x1000**（在 0x120c header 內）是一個**完整向量表**（~100 項）：`[0]=0x10005cf0`（= _sdata，stack top 剛好貼在 .data 前 ✓）、`[1]=0x3ca2d`、`[2]=0x3ca1d`、`[3..6]=0x3ca1f`、`[11]=0x267f1`(SVC)、`[12]=0x3ca29`、`[14]=0x26891`(PendSV)、`[15]=0x268f5`(SysTick)，其餘 0x3ca29 為 default。
+  - 取 **X = 0x3ca2c − 0x24820（我們的 Reset_Handler sec01 偏移） = 0x1820c**… 但 pkg 0x1000→0x18000 ⇒ X−0x1000 = 0x17000 ⇒ **X=0x18000**? 對：`pkg_off + 0x17000`：pkg 0x1000→0x18000 ✓；Reset 0x3ca2c→pkg 0x25a2c = sec01 0x24820 ✓；NMI 0x3ca1c→sec01 0x24810（`b .`）✓；HardFault 0x3ca1e→0x24812（`mov r0,lr; mov r1,sp; bl 0x23280`）✓；0x3ca29→0x2481c（`b .`）✓；SVC 0x267f0→0xe5e4 ✓；PendSV→0xe684 ✓；SysTick→0xe6e8 ✓。全部吻合。
+- ⇒ 載入法：**整包 40MB flat 映像，從 0x17000 起**（本機只載前 0x1E9000 bytes，剛好塞滿 MRAM 2MB 0x17000..0x200000；後面 40MB 的 XIP 還沒處理）。
+- 之前 base-0 之所以能跑，是因為 pkg 0x18000 剛好有 [0x1005095c,0x59a5c] 的巧合（= sec01 0x18000 那個 {SP,PC} 小表）。
+
+### 9.2 新模擬：`sim/band8_try16.resc` + `sim/band8_apollo4_try16.repl`
+
+- LoadBinary `/tmp/pkg_prefix.bin`（= full[0:0x1E9000]）→ 0x17000；`[0]=0x10005cf0`、`[4]=0x3ca2d`；cpu Reset
+- **必需假造 boot 標記**（firmware 在 0x1E9E8 檢查）：`[0x5dfc0]=0x55667788`、`[0x5dfc4]=0x11223344`（0x3BB40 檢查這對 magic）、`[0x5dfe0]=0x12345678`。不填 → 走「bl 0x1e9d4（設 VTOR/SP/PC 跳走）」r0=0x5e000 → 跳進垃圾 BusFault（那是「另一槽/備援」路徑）。
+- 平台 (`try16.repl` = 在 try4 基礎上) 新增：
+  - `clkgen_ram: Memory.MappedMemory @ 0x40004000 size 0x800`（**不能 0x1000**：RTC 模型在 0x40004800，重疊會讓 platform 載入卡死）
+  - `crypto_ram @ 0x400C0000 size 0x4000`、`xip_flash @ 0x14000000 size 0x2000000`（MSPI0 XIP aperture）
+  - `mspi0/1/2: Python.PythonPeripheral @0x40060000/0x40061000/0x40062000 size 0x1000, initable: true`：
+    - ⚠️ **狀態要在 `if request.IsInit:` 初始化**（`initable: true`）；若在 script 頂端寫 `regs={}` 每次 access 都會重設！
+    - 行為：寫 CTRL(off 0) 且 bit0 START → 清 bit0、設 bit1 STATUS；TXRX(bit7)=0（RX）→ rxcount=1 → 讀 RXENTRIES(0x1C)=rxcount；讀 RXFIFO(0x14) 回 0 並遞減；TXENTRIES(0x18)=0。
+  - （原本 pwrctrl stub 仍是 0xffffffff all；0x4FFFF000 stub；gfx stub 0x40090000；ext_sram 0x10160000/0x78000）
+- 結果（try16，RunFor 0.2s）：**0 條 missing peripheral 警告**（只剩 2 條 INFO1 OTP 讀 0x42003240 / 0x42003310 = NVM_OTP/INFO1 未 model → 標記 SilenceRange，回 0 可接受）
+- 流程：reset 0x3ca2d → memsets → .data copy (0x5bba0→0x10005cf0 len 0x1954) → TCM copy (0x18200→0x10000000 len 0x31f0) → bss → `bl main 0x1EAC0` → 0x1EA78 → 0x1E9E8（marker check）→ **0x1EA02**（正常路徑）→ `bl 0x2031c; 0x2d774; 0x2da14; ...` → CLKGEN(MISC 0x40004044: orr 0xFC0000/0x40) → INFO1 讀 → MSPI0/2 PIO 指令（INSTR=0x0F, ADDR=0xC0 等，輪詢 RXENTRIES，經 TCM wait helper 0x10000F42）→ 寫 XIP flash 0x14200000 起 AA55 pattern（memset 變體 0x2da8c 等）→ ... → 0.2s 時 PC=0x2da8c（填 pattern loop）
+- 0.2s 之後（gdb "c" 續跑 / RunFor 2.0）：進入 **NVIC 掃描**：讀 NVIC 位址 0x140..0x17C、0x1C0..、0x240..、0x2C0..、0x300..0x37C、0x380..0x3FC…（= ISER/ICER/ISPR/ICPR/IABR/ITNS 的 word 16..31，即 **IRQ 512..1023**）→ 到 priority(0x400+) 時 **Renode NVIC 模型炸**：
+  `IndexOutOfRangeException at NVIC.ExceptionSimpleArray.get_Item → NVIC.HandlePriorityRead`（NVIC.cs：`IRQCount = 512+16+1`，container 只有 ~534；`HandlePriorityRead(offset-PriorityStart)` 的 index = (offset)+16 → 讀到 IRQ≥512 (~offset 0x400+4*129=0x604) 就超界）
+  → Renode 整個 process **Abort（core dumped）**。
+- 附註：此 NVIC 掃描（IRQ 512..1023）看起來像「firmware 自己在 dump/清 NVIC 全區」或某個 fault handler 的 dump（無法確認是否之前有 fault）。另 nvic 一直有 "MPU RegionNumber / ProcessorFeature" 等 unhandled 讀（不致命）。
+
+### 9.3 下一個 session
+
+1. **繞過/修掉 NVIC crash**（目前唯一硬牆）：
+   - (a) 找那段 NVIC 掃描碼、patch firmware 跳過（需 PC：可試 gdb watchpoint `watch *(unsigned int*)0xE000E140`（Renode gdbstub 可能不支援 watchpoint → 試過 "Remote connection closed" 沒停）；或 Renode bus hook (C# `sysbus.AddWatchpointHook`) 不在 monitor 爆炸半徑）。
+   - (b) 改 Renode：NVIC.cs `IRQCount = 512+16+1` → 1024+16+1 需重編 Infrastructure.dll（重：dotnet）。或用 `Renode.csproj` 重建。
+   - (c) 若這是 fault dump → 找真正的 fault（先查有沒有 HardFault/SVC 觸發）。
+2. 接著的目標：跑完 NVIC 掃描 → 之後應該是 OS 起來 / UART log（platform 未接 uart0 輸出，記得 `uart0 CreateFileBackend @/tmp/uart0.txt true`；`uart0` PL011 模型在 0x4001C000）。
+3. 40MB 套件後段（sec02+，0x5d700 起）目前只載了 MRAM 範圍內（到 0x200000）；之後若有 XIP/MSPI 讀 flash 需要，把後段映到 0x14000000 或以 MSPI 模型提供。
+
+### 9.4 相關檔案
+
+- `sim/band8_apollo4_try16.repl`（最新平台）、`sim/band8_try16.resc`（RunFor 2.0 → NVIC crash）；`sim/band8_try16gdb.resc`（RunFor 0.2 + gdbstub）
+- `/tmp/pkg_prefix.bin` = `head -c 0x1E9000 firmware/m66_1.8.124_full.bin`（每次重開機要用 → 建議腳本化）
+- 舊 try7..try15 = 探索過程（try7 第一次 base 0x17000、try8 加 marker、try10 MSPI0、try11 MSPI2、try15/16 XIP flash）
