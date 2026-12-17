@@ -1,0 +1,10 @@
+mach create "band8"
+machine LoadPlatformDescription @/home/user/Data/Dev/miband8-re/sim/band8_apollo4_try4.repl
+sysbus LoadBinary @/home/user/Data/Dev/miband8-re/sections/sec01.bin 0x0
+sysbus LoadBinary @/home/user/Data/Dev/miband8-re/sections/sec02.bin 0x454f4
+uart0 CreateFileBackend @/tmp/uart0.txt true
+sysbus WriteDoubleWord 0x0 0x1005095c
+sysbus WriteDoubleWord 0x4 0x24821
+cpu Reset
+emulation RunFor "0.1"
+quit

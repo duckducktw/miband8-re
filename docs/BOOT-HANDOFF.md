@@ -75,3 +75,41 @@ D. **真正的 UART 輸出**：Apollo4 uart0..3 在 0x4001C000..0x4001F000（PL0
 - `sim/boot_trace_rn4.log`：加了 stub 後的完整輸出（有警告清單可 grep）
 - `sim/band8_try1_failed.resc`（舊）
 - `../docs/HANDOFF.md`：整體逆向交接（韌體格式、JS API、限定、漏洞面、Ghidra…）
+
+---
+
+## 7. 2026-12-17 續 2：找到真正的 startup（base-0 佈局），跑到 TCM 後 HardFault
+
+### 7.1 新事實（已驗證）
+
+- **sec01 內 0x24820 是 Reset_Handler**（sec02 內同款 @0x586d0，字面常數同、位置差 0x33eb0）。反組譯（sec01 offset）：
+  1. `r0=0xE000ED08; r1=0x18000; str r1,[r0]` → **VTOR = 0x18000**
+  2. `ldr.w sp,[r1]` → **SP = [0x18000] = 0x1005095c**
+  3. `CPACR(0xE000ED88) |= 0xF00000`（FPU CP10/11）
+  4. `memset(0x10000000, 0, 0x60000)`（TCM 384K）、`memset(0x10060000, 0, 0x100000)`（SSRAM 1MB）
+  5. copy .data：`0x5bba0 → 0x10005cf0`，len `0x1954`（0x5bba0 在 sec02 內 ⇒ **兩段連續載入**）
+  6. copy TCM code：`0x18200 → 0x10000000`，len `0x31F0`
+  7. clear bss：`0x10007648 .. 0x1005418c`
+  8. `bl 0x68b4`（main：`bl 0x686c; bl 0x67dc; return 0`）→ 回來後 `bkpt #0`
+- **0x18000 的表只有 2 個有意義的字**：`[0x1005095c, 0x59a5c]`，之後就是程式碼（0x18008 `push {r4,lr}`）→ **不是完整向量表**（沒有 NMI/HardFault/SVC/PendSV/SysTick 入口）。sec02/sec03 的 offset 0x18000 是純程式碼。
+  - sec04 的 0x18000 有另一種 6 字表：`0x100853c0, 0x100106e4, 0x14099e34, 0x14018225, 0x259a60, 0x259a98`；其中 `0x14018225`→sec04[0x18224] 是真的 Thumb 程式碼 ⇒ **sec04 像是連結在 0x14000000（MSPI0 XIP aperture）**（0x14099e34 指到的是字串）。
+- **Renode 重跑（`sim/band8_try5.resc`、平台 `sim/band8_apollo4_try4.repl`）**：sec01@0x0、sec02@0x454f4、`[0x0]=0x1005095c`、`[0x4]=0x24821`、`cpu Reset`、RunFor 0.1s
+  - 平台新增：`ext_sram @0x10160000 size 0x78000`（Apollo4 詳細記憶體圖：0x10160000–0x101D7FFF Extended SRAM）、`gfx` Python stub @0x40090000（Graphics subsystem，吞讀寫回 0）
+  - 全程 **0 條 missing peripheral 警告**（前輪那些缺周邊都不見了）
+  - 執行到 TCM 程式碼（0x10000a80 起是正常 Thumb；`0x10000000` = sec01 0x18200）
+  - 0.1s sim 後停在 **HardFault**：`xPSR=0x40000003`（IPSR=3）、`PC=0xEFFFFFFE`、`LR=0xFFFFFFF9`、`SP=0x100508b8`；堆疊 frame = `r0=1 r1=0x6267dfb8 r2=0 r3=0x100508e4 r12=0 lr=0x10000b33 pc=0x10000b30 xpsr=0x41000200`（frame 的 IPSR=0，可疑）
+  - uart0 以 `uart0 CreateFileBackend @/tmp/uart0.txt true` 掛檔，0.1s 內 0 輸出
+- **GDB 互動已打通**（§4-C ✅）：`sudo apt-get install -y gdb-multiarch`；resc 內 `machine StartGdbServer 3333` + `sleep 25`；`gdb-multiarch -batch -ex "target extended-remote localhost:3333" -ex "info registers" -ex "x/8wx 0x100508b8"` → 可看 PC/SP/LR/xPSR/堆疊 frame／記憶體。
+
+### 7.2 下一個 session 從這開始
+
+1. **追 HardFault**：0x10000b30 在 TCM 內（= sec01 0x18d30）。gdb 可在 0x10000000 落中斷、或 `b *0x10000b30` 看是否真停在那；懷疑是 **SVC/SysTick/PendSV 抓了 0x18000 表外的垃圾**（表只有 2 字）。→ 先確認「0x18000 表怎麼來的／完整 IRQ 表在哪」。
+2. 找**完整向量表**：搜 16+ 個 odd code pointer 的區塊（注意 Ambiq 可能把 vector table 放在 TCM 由 bootloader 填）；`0x1005095c` 這種 SP-like 值還有誰寫（sec01 只 2 處：0x17fcc, 0x18000）。
+3. **sec04 載到 0x14000000**（XIP）：Renode 平台要加 MSPI0 aperture 記憶體（先加 0x14000000 size 0x4D0000 即可），試著跑 sec04。
+4. 別再走「sec01 載 0x200、SP=0x10160000」的舊路（§2-3 的推測）；正確是 base 0 + Reset_Handler。
+
+### 7.3 本輪檔案
+
+- `sim/band8_apollo4_try4.repl`（= stub + ext_sram + gfx stub）
+- `sim/band8_try5.resc`（base-0；RunFor 0.1，無 gdb）、`sim/band8_try5gdb.resc`（+ StartGdbServer 3333 + sleep 25）、`sim/band8_try6.resc`（+ uart0 file backend）
+- 仍要 `cd ~/.hermes/cache/scratch/renode && timeout 90 ./renode --disable-gui -P -1 <resc>`（-e 串接會卡）
