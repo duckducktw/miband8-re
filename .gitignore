@@ -1,0 +1,13 @@
+# 大檔（可依 docs/HANDOFF.md §2.2 重新取得）
+firmware/
+sections/
+watchfaces/
+watchface_unpacked/
+renode/
+*.tar.gz
+*.bin
+*.apk
+*.zip
+__pycache__/
+*.pyc
+tools/Mi8WfBinTool.java

@@ -1,0 +1,13 @@
+# band8 boot attempt
+logLevel 2
+
+mach create "band8"
+machine LoadPlatformDescription @platforms/cpus/ambiq-apollo4.repl
+
+sysbus LoadBinary @/home/user/.hermes/cache/scratch/fw_sections/sec01.bin 0x200
+sysbus WriteDoubleWord 0x0 0x10160000
+sysbus WriteDoubleWord 0x8 0x201
+
+machine Reset
+emulation RunFor "0.05"
+cpu
