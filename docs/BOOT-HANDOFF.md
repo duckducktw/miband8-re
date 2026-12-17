@@ -113,3 +113,41 @@ D. **真正的 UART 輸出**：Apollo4 uart0..3 在 0x4001C000..0x4001F000（PL0
 - `sim/band8_apollo4_try4.repl`（= stub + ext_sram + gfx stub）
 - `sim/band8_try5.resc`（base-0；RunFor 0.1，無 gdb）、`sim/band8_try5gdb.resc`（+ StartGdbServer 3333 + sleep 25）、`sim/band8_try6.resc`（+ uart0 file backend）
 - 仍要 `cd ~/.hermes/cache/scratch/renode && timeout 90 ./renode --disable-gui -P -1 <resc>`（-e 串接會卡）
+
+---
+
+## 8. 續 3：HardFault 定位（gdb 斷點追到 blx 垃圾）
+
+### 8.1 手法
+
+- `sim/band8_gdbbp.resc` = setup + `cpu Reset` + `emulation RunFor "0.001"`（跑到 memset）→ `machine StartGdbServer 3333` → `sleep 60`
+- gdb：`gdb-multiarch -batch -ex "target extended-remote localhost:3333" -ex "hbreak *<addr>" -ex "c" -ex "info registers ..." -ex "x/8wx \$sp" -ex "detach"`
+- **坑**：多個 renode 同時活著會佔 3333 → gdb 連到舊的，然後 "Remote connection closed"。每次跑前 `pgrep -x renode | xargs -r kill`。
+- 0x10000af6 這種 TCM 位址下 hbreak 正常；「中段位址」（0x10000f66）下 hbreak 後 `c` 會回 "Cannot execute this command while the target is running"（疑似 gdb 非同步模式 + Renode gdbstub 的雷）——用「實際會被執行的位址」下點（如 0x1000105a）。
+
+### 8.2 HardFault 的真相（不是向量表）
+
+1. 停 0x10000af6：`r0=1 r4=1 LR=0x1000105f SP=0x1005093c`
+   - 函式 0x10000af6：`push {r4,r5,r6,r7,lr}; sub sp,#0x4c; r4=r0; ldr.w r2,[r0,#0x118]; ...`
+   - 0x10000b18：`ldr r1,[r4,#12]; ldr.w r6,[r4,#0xa0]; mul.w r1,r5,r1; mov r0,r4; bl 0x10000a64; mov r1,r0; add r3,sp,#8; movs r2,#0; mov r0,r4; blx r6`
+   - **r6 = [r4+0xa0]**；r4=1 ⇒ 讀到位址 0xa1 的程式碼位元組 = **0x6df00046** → `blx 0x6df00046` → HardFault。
+   - stacked frame：`pc=0x10000b30`（= blx r6）`lr=0x10000b33`（=0x10000b32）✓
+2. 上一層：0x10000f66 函式（`push.w {r4-r8,lr}; sub sp,#0x40; ...`）內 **0x1000105a `mov r0,r4; bl 0x10000af6`**；r4=r0=1。frame 的 saved LR 區（0x1005097c..）全 0。
+3. 再上一層：0x1000105a 命中時 `LR=0xb1eb`（return 0xb1ea）→ 函式 **0xb1e0** (`push {r4,lr}; mov r4,r0; bl 0x2aee4; ...`) 的 `bl 0x2aee4`。
+4. **0x2aee4 是 thunk**：`5ff800f0`（`ldr.w pc,[pc,#0]`）+ `.word 0x10000f8d` → 跳到 **TCM 0x10000f8c**——也就是 0x10000f66 函式的「中段」(= 0x10000f88 `ldr r3,[r4,#0x120]` 之後的 `cmp r3,#0`)，不是函式頭。
+   - sec01 0x2ae1c..0x2aef4 共 **28 個**這種 thunk（每 8 bytes），全部指 TCM 0x100000xx–0x10002xxx；很多都落在函式體中段（如 0x10000f8c、0x10000f95、0x10000ee8、0x10001028…）。
+5. r0=1 的來源：**0x686c**（main 0x68b4 第一個 bl）裡 `0x686e bl 0xb1d0`（開 FPU）→ `0x6872 movs r0,#1; 0x6874 bl 0xb1e0`。r1=0x1005418c、r2=0xf00000、r3=0xE000ED00（進 0xb1e0 時）。
+
+### 8.3 判讀／假說
+
+- 這個 TCM blob（0x10000000，12.7KB，從 sec01 0x18200 複製）是「給 0xb1e0 這族 wrapper 呼叫的 TCM 例行程式」；thunk 是「呼叫到 TCM copy」的引導。
+- 但 thunk 目標都是「函式中段」→ 兩種可能：
+  1. TCM blob 的入口約定本來如此（被呼叫的 routine 期待 r4 已由 wrapper 設好 = context pointer）⇒ 那 **0xb1e0 傳 r0=1** 就變成本來就該是重點：它期待 r0 = 某個物件，而它拿到 1。
+  2. thunk 目標有系統性偏移（TCM copy 來源/位址錯）→ 比對 28 個目標相對「最近的函式頭」距離，若一致（例如都 +4）就能定。
+- 注意起始 r4=1 是 `mov r4, r0` 的 1（不是記憶體）。0xb1e0 內部把 r4 當「enable 旗標」用（`cbz r4, ...` 選 0x80000000/0x40000000 寫某控制暫存器 [r3+0x34]），所以 r0=1 可能是「enable」的 boolean！
+
+### 8.4 下一個 session
+
+1. **比對 28 個 thunk 目標 vs 函式頭距離**（用 Ghidra 的函式清單或 capstone 找 push 邊界）→ 若一致偏移 → TCM copy 位址/長度線索。
+2. 若 thunk 是對的 → **為什麼 r4=1 會被當 ctx 指標**：0x686c 這支 init 為何 `movs r0,#1`？看 0xb1e0 是不是 `am_hal_pwrctrl_*`（控制暫存器寫 0x40000000 到 [r3+0x34] 像 PWRCTRL 某 bit 開關）。
+3. 補周邊（MCUCTRL/RSTGEN/SECURITY/WDT…）正確回值：`SilenceRange 0x40020000-0x40020FFF` + `0x47FF0000-0x47FF0004` 目前直接回 0（不是 missing 警告）→ 讀值 0 可能讓 init 走錯分支、留下沒初始化的物件（r0=1 的遠因）。
