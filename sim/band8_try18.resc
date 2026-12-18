@@ -1,0 +1,17 @@
+# band8_try18: try16 platform + 4 byte patches (docs/BOOT-HANDOFF.md §10)
+mach create "band8"
+machine LoadPlatformDescription @/home/user/Data/Dev/miband8-re/sim/band8_apollo4_try16.repl
+sysbus LoadBinary @/tmp/pkg_prefix.bin 0x17000
+sysbus WriteDoubleWord 0x5dfc0 0x55667788
+sysbus WriteDoubleWord 0x5dfc4 0x11223344
+sysbus WriteDoubleWord 0x5dfe0 0x12345678
+sysbus WriteDoubleWord 0x0 0x10005cf0
+sysbus WriteDoubleWord 0x4 0x3ca2d
+# patches (§10)
+sysbus WriteWord 0x3c00c 0x4770
+sysbus WriteWord 0x26bb8 0x22e0
+sysbus WriteDoubleWord 0x2ed34 0x20
+sysbus WriteDoubleWord 0x2ed30 0x20
+cpu Reset
+emulation RunFor "2.0"
+quit

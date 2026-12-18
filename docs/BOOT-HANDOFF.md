@@ -197,3 +197,41 @@ D. **真正的 UART 輸出**：Apollo4 uart0..3 在 0x4001C000..0x4001F000（PL0
 - `sim/band8_apollo4_try16.repl`（最新平台）、`sim/band8_try16.resc`（RunFor 2.0 → NVIC crash）；`sim/band8_try16gdb.resc`（RunFor 0.2 + gdbstub）
 - `/tmp/pkg_prefix.bin` = `head -c 0x1E9000 firmware/m66_1.8.124_full.bin`（每次重開機要用 → 建議腳本化）
 - 舊 try7..try15 = 探索過程（try7 第一次 base 0x17000、try8 加 marker、try10 MSPI0、try11 MSPI2、try15/16 XIP flash）
+
+
+## 10. 2026-12-18: NVIC dump skip → FreeRTOS 起來 → yaffs/NAND 卡點
+
+### 10.1 兩行 byte patch（`sim/band8_try18.resc`）
+
+- `WriteWord 0x3c00c 0x4770`（bx lr）：把 NVIC dump 函式（0x3c00c 起，掃 0xE000E100+4*i 到 i=0x380）直接 return → 不再觸發 Renode NVIC `IndexOutOfRangeException`（IRQ≥512 priority read）。
+- `WriteWord 0x26bb8 0x22e0`：`0x26b90` 是 FreeRTOS port.c 的優先權位元數偵測：`movs r2,#0xff` 寫 NVIC IPR0（0xE000E400）讀回 → 真實 Apollo4 是 3 bit（讀回 0xE0 → shift 計數 4）；Renode NVIC IPR 讀回 0xFF → 計數 0xFFFFFFFF → configASSERT port.c:0x1b4。改成寫入 0xE0 → 計數 4 → 過。
+- 同函式亦比對 CPUID（0xE000ED00）：port.c 0x18b/0x18c 對 0x410FC271 / 0x410FC270；Renode Cortex-M4F 讀回 0x411FC272 → 不符（branch 跳過，別去改 constant 讓它「相符」，那會直接進 assert）。
+- 加上以上兩 patch：0 resets / 0 unhandled exceptions → 一路到 FreeRTOS scheduler。
+
+### 10.2 assert 處理鏈
+
+- `0x3b890` = configASSERT 印「assert failed at <file>:<line>」（字串 0x5aec4/0x5ac24/0x58868；file 0x43ed0=port.c、0x43e48=tasks.c）→ `bl 0x3baec` → [0x10007548+0x18] = 0x3bfe5 → `0x3bfe4` NVIC_SystemReset（AIRCR 0x05FA0004）。
+- 0x10007548 vtable：slot1=0x3c00d(dump)、slot2=0x3bcef、…、slot6=0x3bfe5(reset)、…；sec01 內共 5 份 reset 樣板（literal 0x05FA0004 @0x21b70/0x296cc/0x3a228/0x3c008/0x3c680）。
+
+### 10.3 開機流（patch 後）
+
+- Reset_Handler → 0x1eac0 → 0x1ea78 → main `0x1e9e8`（marker check → 0x2031c → flash init → NVIC priority bytes → `bl 0x1ebd0`）
+- `0x1ebd0`：xTaskCreate("Setup" 0x43c18，entry 0x1eb54，stack 0x3c00，prio 0xf，param 0x100077a0) → [0x1000779c]=1 → `bl 0x25684` vTaskStartScheduler（建 IDLE entry 0x259f5、0x26394 建 "Tmr Svc"）→ `b 0x1ebf0` 自旋
+- Setup `0x1eb54`：`bl 0x2fff8`（yaffs init）→ `bl 0x27a38` → `bl 0x278b8` → `bl 0x3c9a4` → `bl 0x3c9b4` → `bl 0x25708` → `bl 0x274b4`（task_mgr_init：完成會設 [0x1004b1e4]=1，再建 bootloader_task 0x1eb86/0x43bf0、bootloader_display_task 0x1eb98/0x43c00）→ `bl 0x258b8` → `0x27338(1000)` → `0x255a4(0)`（= vTaskDelete(NULL)）→ 函式尾 `add sp,#0xc; pop {r4,r5,pc}`
+- 5s/30s RAM 快照：只有 Setup（TCB 0x100192e8, name 0x1001931c）、IDLE（0x10019758）、Tmr Svc（0x10019cc0）；flag [0x1004b1e4]=0 → 從未到 task_mgr_init。
+
+### 10.4 目前卡點：yaffs/NAND 無資料 + 回傳後 reset 圈
+
+- `0x2fff8` → `0x3002a bl 0x39eee("/yaffs2_mount" 0x59864)` → `0x39e2a` → `0x39eba bl 0x34d60`（yaffs guts init）→ `0x34f30 bl 0x379cc` → `0x379d0 bl 0x37248` → `0x3728e bl 0x36f4c` → `0x36f58 bl 0x31372` → `0x31466 bl 0x30f02` → `0x30f3c blx r6`（[r4+0xa0]=0x36151 → `0x36150` readChunkWithTags）→ `blx [r4+0x84]`=0x30379 → `0x2e1fc` → `0x2c5a0` → `0x2eb0c`（NAND 讀）
+- `0x2eb0c`：magic [0x1004f6e8]=0xe5a1；`bl 0x2e304`（r1=0x13）、`bl 0x2e484`（r1=0xc0）、`bl 0x228d0`（r3=0x2e2e1 callback）後，在 `0x2ecb0–0x2ecc6` 以 `[sp,#0xb]`（= 0x10005c77）為完成旗標輪詢，上限 0xf423f 次（每圈 `bl 0x24684`→0x43060 thunk）；完成 callback = `0x2e2e0`（`movs r3,#1; strb r3,[r0]; bx lr`）。
+- 硬體面：NAND 走 **MSPI2 = 0x40062000**（apollo4b.h MSPI0/1/2_IRQn = 20/21/22）；本平台 mspi0/1/2 是 PythonPeripheral，**沒有 IRQ 輸出**、讀回全 0 → 旗標永不被設 → timeout → 回 error → yaffs 重讀 chunk 0 / 0x40 原地繞。
+- 臨時 patch（讓失敗變快）：`WriteDoubleWord 0x2ed34 0x20`、`WriteDoubleWord 0x2ed30 0x20`（0xf423f/0xf4240 → 0x20）→ t48 追蹤：r5 到 0x21 即 exit 0x2ece4 → r4=1 返回。
+- 之後：yaffs 失敗 → main 走到尾 `bl 0x255a4`（vTaskDelete(NULL)）→ 返回 → LR=0x26779（`pxPortInitialiseStack` 0x267cc 寫入的初始 LR）→ `0x26778` trampoline 檢查 `[0x10005fcc] == -1`？不等 → `bl 0x3b890`（port.c 行 0x146 assert）→ reset → **整機 reset 圈**（redo Reset_Handler → 重跑全 boot；`gp10.log` 見 `Resetting platform with SYSRESETREQ` ×2）；正常 FreeRTOS 中 vTaskDelete(NULL) 在 `0x25638` 寫 ICSR 0x10000000（PENDSVSET）後應立刻被 PendSV 切走、永不返回。
+- 試過直接跳過 `0x2fff8`（`WriteWord 0x2fff8 0x2000; 0x2fffa 0x4770`）→ 26 resets / 104 unhandled → 棄。
+
+### 10.5 下一個 session
+
+1. 主線：yaffs 要真資料（NAND 內容不在 40MB 映像內）→ (a) 做最小 yaffs2 內容；(b) 令 mount/讀取假成功或走無 FS 路徑；(c) 或只求 OS/開機指標。
+2. 解 vTaskDelete(NULL) 後 PendSV 為何未在返回前搶佔（BASEPRI/PendSV 優先權/中斷屏蔽），否則永遠撞 trampoline assert → reset。
+3. 補 MSPI2/NAND 模型（IRQ 22 → nvic@22；completion 設 flag 0x10005c77）。
+4. 參考追蹤工具：`/tmp/blx.py`（Thumb BL 掃描）、`tmp/t36..t52.cmd`。
